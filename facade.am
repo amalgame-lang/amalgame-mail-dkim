@@ -1,0 +1,360 @@
+namespace Amalgame.Mail.Dkim
+
+import Amalgame.Collections
+import Amalgame.String
+import Amalgame.Crypto
+
+// ═══════════════════════════════════════════════════════
+//  dkim.am  —  DKIM signing (RFC 6376, rsa-sha256, relaxed)
+// ═══════════════════════════════════════════════════════
+//
+// Phase 6 (deliverability) of the native Amalgame mail server. Signs an
+// outgoing message so receivers (Gmail / Outlook) can verify it came
+// from `family.neitsab.fr` — one of the three pillars (SPF / DKIM /
+// DMARC) that get self-hosted mail accepted instead of junked.
+//
+//   Dkim.Sign(message, key, domain, selector) → the message with a
+//     DKIM-Signature header prepended (a=rsa-sha256, c=relaxed/relaxed).
+//   Dkim.Verify(message, key) → recompute the body hash + signature and
+//     check them (a self-contained oracle; a real receiver fetches the
+//     public key from <selector>._domainkey.<domain> TXT instead).
+//
+// Uses amalgame-crypto for SHA-256 (`Sha256`), the RSA key + RS256
+// signature (`JwsKey`), and byte conversion (`Bytes`). Standard Base64
+// (RFC 4648 §4, the DKIM variant) is inlined since crypto only exposes
+// Base64url.
+//
+// Out of scope (v0.1.0): `simple` canonicalization (relaxed/relaxed
+// only); l= body-length; multiple signatures; signing arbitrary header
+// sets (signs From/To/Subject/Date when present); DNS publication of the
+// public key (see the deliverability runbook — generate with openssl).
+
+public class Dkim {
+    // Sign `message` (raw RFC 5322 headers + body) and return it with a
+    // DKIM-Signature header prepended. `key` is an RS256 JwsKey
+    // (GenerateRs256 / FromPemPrivate). `selector`/`domain` form the DNS
+    // location <selector>._domainkey.<domain>.
+    public static string Sign(string message, JwsKey key, string domain, string selector) {
+        let hb: int = Dkim.headerBodySplit(message)
+        var headerBlock: string = message
+        var body: string = ""
+        if (hb >= 0) {
+            headerBlock = String_Substring(message, 0, hb)
+            let bs: int = hb + 4
+            body = String_Substring(message, bs, String_Length(message) - bs)
+        }
+        let names: List<string> = new List<string>()
+        let vals: List<string> = new List<string>()
+        Dkim.parseHeaders(headerBlock, names, vals)
+
+        // body hash
+        let cbody: string = Dkim.canonBody(body)
+        let bh: string = Dkim.b64(Sha256.Bytes(Bytes.FromString(cbody)))
+
+        // which headers to sign (present, in this order)
+        let wanted: List<string> = new List<string>()
+        wanted.Add("from"); wanted.Add("to"); wanted.Add("subject"); wanted.Add("date")
+        let hdrs: List<string> = new List<string>()
+        let wn: int = wanted.Count()
+        for i in 0..wn {
+            let nm: string = wanted.Get(i)
+            if (Dkim.hasHeader(names, nm)) { hdrs.Add(nm) }
+        }
+        let hTag: string = Dkim.joinColon(hdrs)
+
+        // the DKIM-Signature value, with b= empty (for signing)
+        let dkimNoB: string = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=" + domain
+            + "; s=" + selector + "; h=" + hTag + "; bh=" + bh + "; b="
+
+        // signing input: canon(signed headers) + canon(dkim-sig header, no trailing CRLF, b empty)
+        var toSign: string = ""
+        let sn: int = hdrs.Count()
+        for i in 0..sn {
+            let nm: string = hdrs.Get(i)
+            let v: string = Dkim.headerValue(names, vals, nm)
+            toSign = toSign + Dkim.canonHeader(nm, v) + "\r\n"
+        }
+        toSign = toSign + "dkim-signature:" + Dkim.canonWsp(dkimNoB)
+
+        let sig: List<int> = key.Sign(Bytes.FromString(toSign))
+        let b: string = Dkim.b64(sig)
+
+        let finalHeader: string = "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=" + domain
+            + "; s=" + selector + "; h=" + hTag + "; bh=" + bh + "; b=" + b + "\r\n"
+        return finalHeader + message
+    }
+
+    // Self-contained verification oracle: re-derive the body hash and the
+    // signing input from the message's DKIM-Signature header and check
+    // both against `key`. Returns true iff the signature is valid.
+    public static bool Verify(string message, JwsKey key) {
+        let hb: int = Dkim.headerBodySplit(message)
+        if (hb < 0) { return false }
+        let headerBlock: string = String_Substring(message, 0, hb)
+        let bs: int = hb + 4
+        let body: string = String_Substring(message, bs, String_Length(message) - bs)
+
+        let names: List<string> = new List<string>()
+        let vals: List<string> = new List<string>()
+        Dkim.parseHeaders(headerBlock, names, vals)
+        if (!Dkim.hasHeader(names, "dkim-signature")) { return false }
+        let dv: string = Dkim.headerValue(names, vals, "dkim-signature")
+
+        let bh: string = Dkim.tag(dv, "bh")
+        let b: string = Dkim.tag(dv, "b")
+        let hTag: string = Dkim.tag(dv, "h")
+
+        // body hash check
+        let cbody: string = Dkim.canonBody(body)
+        let bh2: string = Dkim.b64(Sha256.Bytes(Bytes.FromString(cbody)))
+        if (bh != bh2) { return false }
+
+        // rebuild signing input with b= emptied
+        let hdrs: List<string> = Dkim.splitColon(hTag)
+        var toSign: string = ""
+        let sn: int = hdrs.Count()
+        for i in 0..sn {
+            let nm: string = Dkim.lower(hdrs.Get(i))
+            let v: string = Dkim.headerValue(names, vals, nm)
+            toSign = toSign + Dkim.canonHeader(nm, v) + "\r\n"
+        }
+        let dkimNoB: string = Dkim.stripBValue(dv)
+        toSign = toSign + "dkim-signature:" + Dkim.canonWsp(dkimNoB)
+
+        let sigBytes: List<int> = Dkim.b64decode(b)
+        return key.Verify(Bytes.FromString(toSign), sigBytes)
+    }
+
+    // ── header parsing (raw values, unfolded) ─────────
+
+    private static int headerBodySplit(string msg) {
+        return String_IndexOf(msg, "\r\n\r\n")
+    }
+    private static void parseHeaders(string block, List<string> names, List<string> vals) {
+        let norm: string = String_Replace(block, "\r\n", "\n")
+        let lines: List<string> = String_Split(norm, "\n")
+        let n: int = lines.Count()
+        var curName: string = ""
+        var curVal: string = ""
+        var have: bool = false
+        for i in 0..n {
+            let line: string = lines.Get(i)
+            if (String_Length(line) == 0) { continue }
+            let c0: string = String_CharAt1(line, 0)
+            if ((c0 == " " || c0 == "\t") && have) {
+                curVal = curVal + " " + String_TrimStart(line)
+            } else {
+                if (have) { names.Add(curName); vals.Add(curVal) }
+                let colon: int = String_IndexOf(line, ":")
+                if (colon < 0) { curName = Dkim.lower(String_Trim(line)); curVal = "" }
+                else {
+                    curName = Dkim.lower(String_Trim(String_Substring(line, 0, colon)))
+                    curVal = String_TrimStart(String_Substring(line, colon + 1, String_Length(line) - colon - 1))
+                }
+                have = true
+            }
+        }
+        if (have) { names.Add(curName); vals.Add(curVal) }
+    }
+    private static bool hasHeader(List<string> names, string lname) {
+        let n: int = names.Count()
+        for i in 0..n { if (names.Get(i) == lname) { return true } }
+        return false
+    }
+    // last occurrence wins (DKIM-Signature we add is first; for signed
+    // headers there is normally one each).
+    private static string headerValue(List<string> names, List<string> vals, string lname) {
+        var v: string = ""
+        let n: int = names.Count()
+        for i in 0..n { if (names.Get(i) == lname) { v = vals.Get(i) } }
+        return v
+    }
+
+    // ── canonicalization (relaxed) ────────────────────
+
+    private static string canonHeader(string lname, string rawValue) {
+        return lname + ":" + Dkim.canonWsp(String_Trim(rawValue))
+    }
+    // Collapse WSP runs to a single SP and drop trailing WSP.
+    private static string canonWsp(string s) {
+        var out: string = ""
+        let n: int = String_Length(s)
+        var i: int = 0
+        var inWsp: bool = false
+        while (i < n) {
+            let c: string = String_CharAt1(s, i)
+            if (c == " " || c == "\t") { inWsp = true }
+            else {
+                if (inWsp) { out = out + " " }
+                inWsp = false
+                out = out + c
+            }
+            i = i + 1
+        }
+        return out
+    }
+    private static string canonBody(string body) {
+        let norm: string = String_Replace(body, "\r\n", "\n")
+        let lines: List<string> = String_Split(norm, "\n")
+        let proc: List<string> = new List<string>()
+        let n: int = lines.Count()
+        for i in 0..n { proc.Add(Dkim.canonWsp(lines.Get(i))) }
+        var last: int = proc.Count() - 1
+        while (last >= 0 && String_Length(proc.Get(last)) == 0) { last = last - 1 }
+        if (last < 0) { return "" }
+        var out: string = ""
+        for i in 0..(last + 1) { out = out + proc.Get(i) + "\r\n" }
+        return out
+    }
+
+    // ── DKIM-Signature tag helpers ────────────────────
+
+    // Value of tag `t` in "k=v; k2=v2; ..." (whitespace-insensitive).
+    private static string tag(string sig, string t) {
+        let parts: List<string> = Dkim.splitChar(sig, ";")
+        let n: int = parts.Count()
+        for i in 0..n {
+            let p: string = String_Trim(parts.Get(i))
+            let eq: int = String_IndexOf(p, "=")
+            if (eq > 0) {
+                let k: string = String_Trim(String_Substring(p, 0, eq))
+                if (k == t) {
+                    return Dkim.stripWsp(String_Substring(p, eq + 1, String_Length(p) - eq - 1))
+                }
+            }
+        }
+        return ""
+    }
+    // Return the signature value with the b= tag's value emptied (keeps
+    // "b=" but drops everything after it, up to the next ";").
+    private static string stripBValue(string sig) {
+        let bpos: int = Dkim.findTag(sig, "b")
+        if (bpos < 0) { return sig }
+        // bpos points at the 'b' of "b="; keep up to and including "b="
+        let head: string = String_Substring(sig, 0, bpos) + "b="
+        // find ';' after the b= value
+        let after: string = String_Substring(sig, bpos, String_Length(sig) - bpos)
+        let semi: int = String_IndexOf(after, ";")
+        if (semi < 0) { return head }
+        let tail: string = String_Substring(after, semi, String_Length(after) - semi)
+        return head + tail
+    }
+    // index of the "b" tag key (a "b=" not preceded by alnum, to avoid
+    // matching "bh=").
+    private static int findTag(string sig, string t) {
+        let parts: List<string> = Dkim.splitChar(sig, ";")
+        var pos: int = 0
+        let n: int = parts.Count()
+        for i in 0..n {
+            let raw: string = parts.Get(i)
+            let p: string = String_Trim(raw)
+            let eq: int = String_IndexOf(p, "=")
+            if (eq > 0) {
+                let k: string = String_Trim(String_Substring(p, 0, eq))
+                if (k == t) {
+                    // locate this segment's "b=" within the original sig
+                    return String_IndexOf(sig, k + "=")
+                }
+            }
+            pos = pos + String_Length(raw) + 1
+        }
+        return -1
+    }
+    // Remove all WSP (DKIM b=/bh= values are WSP-folded in transit).
+    private static string stripWsp(string s) {
+        var out: string = ""
+        let n: int = String_Length(s)
+        for i in 0..n {
+            let c: string = String_CharAt1(s, i)
+            if (c != " " && c != "\t" && c != "\r" && c != "\n") { out = out + c }
+        }
+        return out
+    }
+
+    // ── small utils ───────────────────────────────────
+
+    private static string lower(string s) { return String_ToLower(s) }
+    private static string joinColon(List<string> items) {
+        var out: string = ""
+        let n: int = items.Count()
+        for i in 0..n {
+            if (i > 0) { out = out + ":" }
+            out = out + items.Get(i)
+        }
+        return out
+    }
+    private static List<string> splitColon(string s) { return Dkim.splitChar(s, ":") }
+    private static List<string> splitChar(string s, string sep) {
+        let out: List<string> = new List<string>()
+        var rest: string = s
+        var idx: int = String_IndexOf(rest, sep)
+        while (idx >= 0) {
+            out.Add(String_Substring(rest, 0, idx))
+            rest = String_Substring(rest, idx + 1, String_Length(rest) - idx - 1)
+            idx = String_IndexOf(rest, sep)
+        }
+        out.Add(rest)
+        return out
+    }
+
+    // ── standard Base64 (RFC 4648 §4, with padding) ───
+
+    private static string b64(List<int> bytes) {
+        let alpha: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        let n: int = bytes.Count()
+        var out: string = ""
+        var i: int = 0
+        while (i + 3 <= n) {
+            let b0: int = bytes.Get(i) & 255
+            let b1: int = bytes.Get(i + 1) & 255
+            let b2: int = bytes.Get(i + 2) & 255
+            out = out + String_CharAt1(alpha, b0 / 4)
+            out = out + String_CharAt1(alpha, ((b0 & 3) * 16) + (b1 / 16))
+            out = out + String_CharAt1(alpha, ((b1 & 15) * 4) + (b2 / 64))
+            out = out + String_CharAt1(alpha, b2 & 63)
+            i = i + 3
+        }
+        let rem: int = n - i
+        if (rem == 1) {
+            let b0: int = bytes.Get(i) & 255
+            out = out + String_CharAt1(alpha, b0 / 4)
+            out = out + String_CharAt1(alpha, (b0 & 3) * 16)
+            out = out + "=="
+        }
+        if (rem == 2) {
+            let b0: int = bytes.Get(i) & 255
+            let b1: int = bytes.Get(i + 1) & 255
+            out = out + String_CharAt1(alpha, b0 / 4)
+            out = out + String_CharAt1(alpha, ((b0 & 3) * 16) + (b1 / 16))
+            out = out + String_CharAt1(alpha, (b1 & 15) * 4)
+            out = out + "="
+        }
+        return out
+    }
+    private static List<int> b64decode(string s) {
+        let alpha: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        let out: List<int> = new List<int>()
+        var acc: int = 0
+        var nbits: int = 0
+        let n: int = String_Length(s)
+        for i in 0..n {
+            let c: string = String_CharAt1(s, i)
+            let v: int = String_IndexOf(alpha, c)
+            if (v < 0) { continue }
+            acc = (acc * 64) + v
+            nbits = nbits + 6
+            if (nbits >= 8) {
+                nbits = nbits - 8
+                let shift: int = Dkim.pow2(nbits)
+                out.Add((acc / shift) & 255)
+                acc = acc & (shift - 1)
+            }
+        }
+        return out
+    }
+    private static int pow2(int e) {
+        var r: int = 1
+        for i in 0..e { r = r * 2 }
+        return r
+    }
+}

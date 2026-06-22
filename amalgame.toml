@@ -1,0 +1,31 @@
+# Package manifest — amalgame-mail-dkim
+#
+# DKIM signing (RFC 6376, rsa-sha256, relaxed/relaxed) for the native
+# Amalgame mail server (Phase 6, deliverability). Signs outgoing messages
+# so receivers can verify they came from the domain — one of SPF/DKIM/
+# DMARC. Pure Amalgame over amalgame-crypto (SHA-256 + RS256 signature).
+#
+# See Amalgame/docs/proposals/native-mail-server.md.
+#
+# Installation:
+#   amc package add mail-dkim
+#   amc package add github.com/amalgame-lang/amalgame-mail-dkim@v0.1.0
+
+[package]
+name              = "amalgame-mail-dkim"
+version           = "0.1.0"
+license           = "Apache-2.0"
+description       = "DKIM signing (RFC 6376, rsa-sha256, relaxed/relaxed) for the native Amalgame mail server: Dkim.Sign produces a DKIM-Signature header, Dkim.Verify checks it. Built on amalgame-crypto (Sha256 + JwsKey RS256)."
+authors           = ["Bastien Mouget"]
+required-amalgame = ">=0.8.72"
+schema-version    = 1
+
+[dependencies]
+amalgame-crypto = ">=0.8.0"
+
+[stdlib]
+class     = "Dkim"
+header    = "facade-stub.h"
+namespace = "Amalgame.Mail.Dkim"
+facade    = "facade.am"
+libs      = []

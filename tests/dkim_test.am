@@ -1,0 +1,62 @@
+// Test suite for amalgame-mail-dkim — sign a message and verify it
+// (round-trip), confirm tampering and a wrong key are rejected.
+
+namespace Tests
+
+import Amalgame.Collections
+import Amalgame.Crypto
+import Amalgame.Mail.Dkim
+
+public class Program {
+    public static void Main(string[] args) {
+        let key: JwsKey = JwsKey.GenerateRs256()
+        let msg: string = "From: alice@family.neitsab.fr\r\n"
+            + "To: bob@example.com\r\n"
+            + "Subject: Bonjour\r\n"
+            + "Date: Mon, 01 Jan 2026 12:00:00 +0000\r\n"
+            + "\r\n"
+            + "Hello body line one\r\n"
+            + "second line  with   spaces\r\n"
+
+        // 1. sign → header present with the expected tags
+        let sigMsg: string = Dkim.Sign(msg, key, "family.neitsab.fr", "sel1")
+        if (String_StartsWith(sigMsg, "DKIM-Signature:")
+            && String_Contains(sigMsg, "a=rsa-sha256")
+            && String_Contains(sigMsg, "d=family.neitsab.fr")
+            && String_Contains(sigMsg, "s=sel1")
+            && String_Contains(sigMsg, "bh=") && String_Contains(sigMsg, "b=")) {
+            Console.WriteLine("[PASS] sign produces header")
+        } else { Console.WriteLine("[FAIL] sign header: " + sigMsg) }
+
+        // 2. round-trip verify
+        let ok: bool = Dkim.Verify(sigMsg, key)
+        if (ok) { Console.WriteLine("[PASS] verify round-trip") }
+        else { Console.WriteLine("[FAIL] verify round-trip") }
+
+        // 3. body tamper → verify fails (body hash mismatch)
+        let tampered: string = String_Replace(sigMsg, "Hello body line one", "Hello body line ONE")
+        let okT: bool = Dkim.Verify(tampered, key)
+        if (!okT) { Console.WriteLine("[PASS] body tamper rejected") }
+        else { Console.WriteLine("[FAIL] body tamper rejected") }
+
+        // 4. header tamper → verify fails (signature mismatch)
+        let tampered2: string = String_Replace(sigMsg, "Subject: Bonjour", "Subject: Evil")
+        let okT2: bool = Dkim.Verify(tampered2, key)
+        if (!okT2) { Console.WriteLine("[PASS] header tamper rejected") }
+        else { Console.WriteLine("[FAIL] header tamper rejected") }
+
+        // 5. wrong key → verify fails
+        let key2: JwsKey = JwsKey.GenerateRs256()
+        let okW: bool = Dkim.Verify(sigMsg, key2)
+        if (!okW) { Console.WriteLine("[PASS] wrong key rejected") }
+        else { Console.WriteLine("[FAIL] wrong key rejected") }
+
+        // 6. body-only change with matching re-sign verifies (sanity:
+        //    signing a different body yields a self-consistent signature)
+        let msg2: string = "From: x@family.neitsab.fr\r\nSubject: Re\r\n\r\nDifferent body\r\n"
+        let sigMsg2: string = Dkim.Sign(msg2, key, "family.neitsab.fr", "sel1")
+        let ok2: bool = Dkim.Verify(sigMsg2, key)
+        if (ok2) { Console.WriteLine("[PASS] verify second message") }
+        else { Console.WriteLine("[FAIL] verify second message") }
+    }
+}
